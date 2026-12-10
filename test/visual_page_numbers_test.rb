@@ -3,6 +3,7 @@
 require "fileutils"
 require "minitest/autorun"
 require "minitest/mock"
+require_relative "../lib/page_extraction_cache"
 require_relative "../lib/visual_page_numbers"
 
 class VisualPageNumbersTest < Minitest::Test
@@ -144,9 +145,55 @@ class VisualPageNumbersTest < Minitest::Test
     end
   end
 
+  # A later range reuses successful OCR, retries failures, and reevaluates label support.
+  def test_resume_reuses_successful_ocr_candidates_and_retries_failed_probes
+    Dir.mktmpdir do |directory|
+      input = File.join(directory, "book.pdf")
+      File.write(input, "%PDF unchanged source")
+      open_cache = -> do
+        PdfToLlmMd::PageExtractionCache.new(
+          root: File.join(directory, "cache"), input_path: input,
+          settings_sha256: "settings", adapter: "auto"
+        )
+      end
+      responses = {
+        [27, :left, :color, 6] => tsv("24", left: 100),
+        [28, :right, :color, 6] => tsv("25", left: 650)
+      }
+
+      with_fake_tools(responses: responses, failed_pages: [28]) do
+        labels = PdfToLlmMd::VisualPageNumbers.extract(
+          input: input, pages: [27], total_pages: 290, cache: open_cache.call
+        )
+        assert_empty labels
+      end
+      assert_equal [], open_cache.call.fetch_visual_candidates(26)
+      assert_equal [24], open_cache.call.fetch_visual_candidates(27)
+      assert_nil open_cache.call.fetch_visual_candidates(28)
+
+      commands = []
+      with_fake_tools(responses: responses, commands: commands) do
+        labels = PdfToLlmMd::VisualPageNumbers.extract(
+          input: input, pages: [27, 28], total_pages: 290, cache: open_cache.call
+        )
+        assert_equal({ 27 => "24", 28 => "25" }, labels)
+      end
+      rendered = commands.select { |command| command.first == "pdftoppm" }
+      assert_equal %w[28 29], rendered.map { |command| command.fetch(2) }.uniq.sort
+
+      entry = File.join(open_cache.call.namespace_dir, "visual-candidates-0027.json")
+      File.write(entry, File.read(entry).sub('"candidates":[24]', '"candidates":[99]'))
+      assert_nil open_cache.call.fetch_visual_candidates(27)
+
+      File.write(input, "%PDF changed source")
+      assert_nil open_cache.call.fetch_visual_candidates(26)
+    end
+  end
+
   private
 
-  def with_fake_tools(responses:, commands: nil, environments: nil)
+  # Stubs the subprocess calls, optionally logging argv and forcing OCR failures on selected pages.
+  def with_fake_tools(responses:, commands: nil, environments: nil, failed_pages: [])
     mutex = Mutex.new
     capture3 = lambda do |*args|
       env = args.first.is_a?(Hash) ? args.shift : nil
@@ -174,7 +221,7 @@ class VisualPageNumbersTest < Minitest::Test
           [page.to_i, side.to_sym, variant.to_sym, psm],
           tsv_header
         )
-        [payload, "", FakeStatus.new(true)]
+        [payload, "", FakeStatus.new(!failed_pages.include?(page.to_i))]
       else
         raise "Unexpected command: #{command.inspect}"
       end

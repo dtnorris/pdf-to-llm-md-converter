@@ -82,11 +82,27 @@ abort(parser.to_s) unless input
 begin
   config = YAML.safe_load_file(options[:config])
   backend = (options[:backend] || config.dig("converter", "adapter") || "auto").to_s
+  required_tools = %w[pdfinfo qpdf]
+  required_tools << "pdftotext" if backend == "auto"
+  missing_tools = required_tools.reject do |tool|
+    system("sh", "-c", 'command -v "$1" >/dev/null 2>&1', "sh", tool)
+  end
+  unless missing_tools.empty?
+    raise PdfToLlmMd::AdapterError, "Required PDF tools unavailable on PATH: #{missing_tools.join(', ')}"
+  end
+
+  docling_adapter = PdfToLlmMd::DoclingAdapter.new(config: config) if %w[auto docling].include?(backend)
+  if docling_adapter && config.dig("converter", "command").to_s.include?("%{executable}") && !docling_adapter.available?
+    raise PdfToLlmMd::AdapterError,
+          "Configured Docling executable #{config.dig('converter', 'executable').inspect} is unavailable. " \
+          "From #{ROOT}, run bin/setup if needed, then source .venv/bin/activate before retrying."
+  end
+
   adapter = case backend
   when "auto"
-    PdfToLlmMd::AutoAdapter.new(config: config)
+    PdfToLlmMd::AutoAdapter.new(config: config, docling_adapter: docling_adapter)
   when "docling"
-    PdfToLlmMd::DoclingAdapter.new(config: config)
+    docling_adapter
   when "apple-vision"
     PdfToLlmMd::AppleVisionAdapter.new(config: config).tap do |candidate|
       unless candidate.available?

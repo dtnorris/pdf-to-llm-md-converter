@@ -300,7 +300,9 @@ module PdfToLlmMd
       )
     end
 
-    def pdf_visual_page_numbers(input, pages, total_pages, known_labels, progress = nil)
+    # Detects and returns printed labels for physical pages, optionally reusing cached OCR candidates.
+    # Detection errors that are not handled by the visual detector propagate to the conversion.
+    def pdf_visual_page_numbers(input, pages, total_pages, known_labels, progress = nil, cache: nil)
       preprocessing_progress = if progress
         lambda do |current:, total_pages:|
           if current.zero?
@@ -321,7 +323,8 @@ module PdfToLlmMd
         pages: pages,
         total_pages: total_pages,
         known_labels: known_labels,
-        progress: preprocessing_progress
+        progress: preprocessing_progress,
+        cache: cache
       )
     end
 
