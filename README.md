@@ -168,6 +168,10 @@ bin/convert /path/to/input.pdf \
   --output-dir /path/to/output
 ```
 
+For long conversions, use `bin/convert-cached` in place of `bin/convert` and
+repeat the same command after an interruption to reuse completed page work.
+See the [page cache guide](docs/PAGE_EXTRACTION_CACHE.md) for cache controls.
+
 ### Automatic backend selection
 
 `bin/convert` defaults to `--backend auto`. For each qpdf-isolated page, auto mode
@@ -248,7 +252,7 @@ source .venv/bin/activate
 
 After activation, use `python`.
 
-### `No such file or directory - pdfinfo`
+### Missing `pdfinfo` or `pdftotext`
 
 Install Poppler:
 
@@ -256,7 +260,7 @@ Install Poppler:
 brew install poppler
 ```
 
-### `No such file or directory - qpdf`
+### Missing `qpdf`
 
 Install qpdf:
 

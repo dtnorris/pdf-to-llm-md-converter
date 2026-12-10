@@ -263,7 +263,8 @@ class ConverterProgressEventsTest < Minitest::Test
       )
 
       visible_extract = ->(input:, pages:, total_pages:) { {} }
-      visual_extract = lambda do |input:, pages:, total_pages:, known_labels:, progress:|
+      visual_extract = lambda do |input:, pages:, total_pages:, known_labels:, progress:, cache:|
+        assert_nil cache
         progress.call(current: 0, total_pages: pages.length)
         pages.each_index do |index|
           progress.call(current: index + 1, total_pages: pages.length)

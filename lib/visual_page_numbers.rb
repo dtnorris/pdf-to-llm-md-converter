@@ -19,20 +19,26 @@ module PdfToLlmMd
     }.freeze
     WORKER_COUNT = 2
 
-    def self.extract(input:, pages:, total_pages:, known_labels: {}, progress: nil)
-      new(input: input, total_pages: total_pages).numbers_for(
+    # Returns sequence-supported printed labels for physical PDF pages, optionally using an OCR cache.
+    # Invalid page arguments and unexpected tool or cache errors raise.
+    def self.extract(input:, pages:, total_pages:, known_labels: {}, progress: nil, cache: nil)
+      new(input: input, total_pages: total_pages, cache: cache).numbers_for(
         pages,
         known_labels: known_labels,
         progress: progress
       )
     end
 
-    def initialize(input:, total_pages:)
+    # Binds the PDF path, positive page count and optional candidate cache. Invalid counts raise.
+    def initialize(input:, total_pages:, cache: nil)
       @input = File.expand_path(input)
       @total_pages = Integer(total_pages)
+      @cache = cache
       raise ArgumentError, "total_pages must be positive" unless @total_pages.positive?
     end
 
+    # Returns requested physical pages mapped to uniquely supported printed labels.
+    # Invalid pages and unexpected tool or cache errors raise.
     def numbers_for(pages, known_labels: {}, progress: nil)
       requested_pages = Array(pages).map { |page| validate_page!(page) }.uniq.sort
       return {}.freeze if requested_pages.empty?
@@ -43,12 +49,14 @@ module PdfToLlmMd
       end.select { |page| page.between?(1, @total_pages) }.uniq.sort
 
       pages_to_ocr = inspection_pages.reject { |page| known_numeric.key?(page) }
-      geometries = load_page_geometries(pages_to_ocr)
-      visual_candidates = detect_candidates(
-        pages_to_ocr,
+      cached_candidates = pages_to_ocr.to_h { |page| [page, @cache&.fetch_visual_candidates(page)] }.compact
+      pending_pages = pages_to_ocr - cached_candidates.keys
+      geometries = load_page_geometries(pending_pages)
+      visual_candidates = cached_candidates.merge(detect_candidates(
+        pending_pages,
         geometries,
         progress: progress
-      )
+      ))
 
       candidates = known_numeric.transform_values { |value| [value].freeze }.merge(visual_candidates)
 
@@ -109,6 +117,8 @@ module PdfToLlmMd
       {}.freeze
     end
 
+    # Returns OCR candidates for pages with known geometry and saves successful probes before reporting progress.
+    # Unexpected tool or cache errors propagate from the workers.
     def detect_candidates(pages, geometries, progress: nil)
       pages = pages.select { |page| geometries.key?(page) }
       return {}.freeze if pages.empty?
@@ -127,7 +137,8 @@ module PdfToLlmMd
           Thread.new do
             loop do
               page = queue.pop(true)
-              candidates = candidates_for_page(page, geometries.fetch(page), tmpdir)
+              candidates, complete = candidates_for_page(page, geometries.fetch(page), tmpdir)
+              @cache&.store_visual_candidates(page, candidates) if complete
               mutex.synchronize do
                 results[page] = candidates
                 completed += 1
@@ -147,24 +158,28 @@ module PdfToLlmMd
       results.transform_values { |values| values.uniq.sort.freeze }.freeze
     end
 
+    # Returns a physical page's corner OCR candidates and whether its probes completed successfully.
+    # Missing executables yield an incomplete result. Other unexpected errors raise.
     def candidates_for_page(page, geometry, tmpdir)
       crop = crop_geometry(geometry)
-      candidates = []
+      left, left_complete = candidates_for_side(page, :left, crop, tmpdir)
+      right, right_complete = candidates_for_side(page, :right, crop, tmpdir)
 
-      [:left, :right].each do |side|
-        side_candidates = candidates_for_side(page, side, crop, tmpdir)
-        candidates.concat(side_candidates)
-      end
-
-      candidates.uniq.freeze
+      [(left + right).uniq.sort.freeze, left_complete && right_complete]
     rescue Errno::ENOENT
-      [].freeze
+      [[].freeze, false]
     end
 
+    # Returns a corner's candidates and a completion flag. Failed renders or OCR runs
+    # mark the result incomplete while alternate raster or OCR settings can still yield candidates.
     def candidates_for_side(page, side, crop, tmpdir)
+      complete = true
       RASTER_VARIANTS.each do |variant, raster_flags|
         image_path = render_corner(page, side, variant, raster_flags, crop, tmpdir)
-        next unless image_path
+        unless image_path
+          complete = false
+          next
+        end
 
         OCR_PAGE_SEGMENTATION_MODES.each do |psm|
           candidates = ocr_candidates(
@@ -174,11 +189,12 @@ module PdfToLlmMd
             crop_height: crop.fetch(:band_height),
             psm: psm
           )
-          return candidates unless candidates.empty?
+          complete = false if candidates.nil?
+          return [candidates, complete] unless candidates.nil? || candidates.empty?
         end
       end
 
-      [].freeze
+      [[].freeze, complete]
     end
 
     def crop_geometry(geometry)
@@ -222,6 +238,8 @@ module PdfToLlmMd
       File.file?(path) ? path : nil
     end
 
+    # Returns plausible printed numbers from the image crop, or nil when Tesseract fails to run successfully.
+    # Other unexpected subprocess errors propagate.
     def ocr_candidates(image_path, side:, crop_width:, crop_height:, psm:)
       env = {
         "OMP_THREAD_LIMIT" => "1",
@@ -235,7 +253,7 @@ module PdfToLlmMd
         "--psm", psm.to_s,
         "tsv"
       )
-      return [].freeze unless status.success?
+      return nil unless status.success?
 
       sanitized = stdout.to_s.encode(
         "UTF-8",
@@ -277,7 +295,7 @@ module PdfToLlmMd
         value
       end.uniq.freeze
     rescue Errno::ENOENT
-      [].freeze
+      nil
     end
 
     def sequence_supported?(physical_page, value, candidates)

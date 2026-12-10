@@ -17,6 +17,8 @@ module PdfToLlmMd
       super
     end
 
+    # Runs a conversion with the selected cache settings and returns the ordinary conversion result.
+    # Cache setup and conversion errors propagate to the caller.
     def convert(
       input:,
       output_dir:,
@@ -26,6 +28,7 @@ module PdfToLlmMd
       printed_page_offset: nil,
       progress: nil
     )
+      @page_extraction_cache = nil
       configure_page_cache!(output_dir)
 
       result = super(
@@ -40,9 +43,29 @@ module PdfToLlmMd
 
       report_page_cache if cache_reporting?
       result
+    rescue StandardError, Interrupt
+      @page_extraction_cache&.verify_source!
+      raise
     end
 
     private
+
+    # Creates or returns this run's source-bound cache. Invalid source or cache paths raise.
+    def page_extraction_cache(input)
+      @page_extraction_cache ||= PageExtractionCache.new(
+        root: @page_cache_root,
+        input_path: input,
+        settings_sha256: @page_cache_settings_sha256,
+        adapter: adapter_name(@adapter)
+      )
+    end
+
+    # Returns printed labels from visual detection, sharing checkpoints with extraction when enabled.
+    # Cache or detector errors propagate to the caller.
+    def pdf_visual_page_numbers(input, pages, total_pages, known_labels, progress = nil)
+      cache = page_extraction_cache(input) if page_cache_enabled?
+      super(input, pages, total_pages, known_labels, progress, cache: cache)
+    end
 
     def extract_pages(input:, pages:, progress: nil)
       unless page_cache_enabled?
@@ -62,12 +85,7 @@ module PdfToLlmMd
               "Refresh pages outside selected range: #{outside_range.join(', ')}"
       end
 
-      cache = PageExtractionCache.new(
-        root: @page_cache_root,
-        input_path: input,
-        settings_sha256: @page_cache_settings_sha256,
-        adapter: adapter_name(@adapter)
-      )
+      cache = page_extraction_cache(input)
 
       documents = {}
       completed = 0

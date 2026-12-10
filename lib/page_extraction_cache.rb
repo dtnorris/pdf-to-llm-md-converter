@@ -8,6 +8,7 @@ require_relative "extraction_result"
 module PdfToLlmMd
   class PageExtractionCache
     SCHEMA = "pdf-to-llm-md/page-extraction-cache/v0.1"
+    VISUAL_CANDIDATES_SCHEMA = "pdf-to-llm-md/visual-page-candidates/v1"
 
     class Error < StandardError; end
 
@@ -87,6 +88,33 @@ module PdfToLlmMd
       FileUtils.rm_f(entry_path(positive_page(page)))
     end
 
+    # Returns the physical page's OCR candidates, including an empty successful result.
+    # Missing, invalid or corrupt entries return nil. Other I/O errors propagate.
+    def fetch_visual_candidates(page)
+      page = positive_page(page)
+      payload = JSON.parse(File.read(visual_candidates_path(page), encoding: "UTF-8"))
+      return nil unless payload.is_a?(Hash) && payload["identity"] == visual_candidates_identity(page)
+
+      candidates = payload["candidates"]
+      return nil unless candidates.is_a?(Array) && candidates.all? { |value| value.is_a?(Integer) && value.positive? }
+      return nil unless payload["sha256"] == Digest::SHA256.hexdigest(JSON.generate(candidates))
+
+      candidates.freeze
+    rescue Errno::ENOENT, JSON::ParserError
+      nil
+    end
+
+    # Atomically saves successful OCR candidates for a physical page. Invalid pages or I/O failures raise.
+    def store_visual_candidates(page, candidates)
+      page = positive_page(page)
+      payload = {
+        "identity" => visual_candidates_identity(page),
+        "candidates" => candidates,
+        "sha256" => Digest::SHA256.hexdigest(JSON.generate(candidates))
+      }
+      atomic_write(visual_candidates_path(page), JSON.generate(payload) + "\n")
+    end
+
     def verify_source!
       current = Digest::SHA256.file(@input_path).hexdigest
       return true if current == @source_sha256
@@ -99,6 +127,16 @@ module PdfToLlmMd
     end
 
     private
+
+    # Returns the distinct path for a validated physical page's OCR checkpoint.
+    def visual_candidates_path(page)
+      File.join(@namespace_dir, "visual-candidates-#{format('%04d', page)}.json")
+    end
+
+    # Returns the visual OCR checkpoint identity for the validated physical page.
+    def visual_candidates_identity(page)
+      identity_payload(page).merge("schema" => VISUAL_CANDIDATES_SCHEMA)
+    end
 
     def discard_namespace!
       FileUtils.rm_rf(@namespace_dir)
