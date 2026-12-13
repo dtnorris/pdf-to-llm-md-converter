@@ -168,9 +168,12 @@ bin/convert /path/to/input.pdf \
   --output-dir /path/to/output
 ```
 
-For long conversions, use `bin/convert-cached` in place of `bin/convert` and
-repeat the same command after an interruption to reuse completed page work.
-See the [page cache guide](docs/PAGE_EXTRACTION_CACHE.md) for cache controls.
+After a failure, repeat the command with the same output directory.
+`bin/convert` saves completed printed-page OCR probes and extracts page text
+afresh. Switching extraction backends reuses the same probes. To also resume
+page text extraction, use `bin/convert-cached` from the start. Either command
+accepts `--no-page-cache` for a clean run. See the
+[page cache guide](docs/PAGE_EXTRACTION_CACHE.md) for details.
 
 ### Automatic backend selection
 

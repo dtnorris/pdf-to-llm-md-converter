@@ -68,6 +68,10 @@ parser = OptionParser.new do |opts|
     "Printed page = PDF page + OFFSET; bypass automatic printed-page detection"
   ) { |value| options[:printed_page_offset] = value }
 
+  opts.on("--no-page-cache", "Skip reading and writing page checkpoints") do
+    options[:no_page_cache] = true
+  end
+
   opts.on("-h", "--help", "Show help") do
     puts opts
     exit 0
@@ -112,6 +116,12 @@ begin
     end
   else
     raise ArgumentError, "Unknown backend: #{backend.inspect}"
+  end
+
+  # convert-cached preloads the extension with its own cache and repair settings.
+  unless defined?(PdfToLlmMd::ConverterPageCache) || options[:no_page_cache]
+    require "converter_page_cache"
+    ENV["PDF_TO_LLM_PAGE_CACHE"] = "visual"
   end
 
   reporter = PdfToLlmMd::ProgressReporter.new
