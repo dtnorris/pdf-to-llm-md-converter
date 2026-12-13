@@ -28,6 +28,7 @@ module PdfToLlmMd
       printed_page_offset: nil,
       progress: nil
     )
+      @visual_cache = nil
       @page_extraction_cache = nil
       configure_page_cache!(output_dir)
 
@@ -60,13 +61,26 @@ module PdfToLlmMd
       )
     end
 
-    # Returns printed labels from visual detection, sharing checkpoints with extraction when enabled.
+    # Returns printed labels using backend-independent OCR checkpoints when enabled.
     # Cache or detector errors propagate to the caller.
     def pdf_visual_page_numbers(input, pages, total_pages, known_labels, progress = nil)
-      cache = page_extraction_cache(input) if page_cache_enabled?
-      super(input, pages, total_pages, known_labels, progress, cache: cache)
+      return super unless @visual_cache_enabled
+
+      # The detector has fixed OCR settings. Extraction configuration and backend
+      # changes must not force another pass over the same physical pages.
+      @visual_cache = PageExtractionCache.new(
+        root: @page_cache_root,
+        input_path: input,
+        settings_sha256: Digest::SHA256.file(File.join(__dir__, "visual_page_numbers.rb")).hexdigest,
+        adapter: "printed-page-ocr"
+      )
+      super(input, pages, total_pages, known_labels, progress, cache: @visual_cache)
+    ensure
+      @visual_cache&.verify_source!
     end
 
+    # Returns fresh or cached page text. Reject a changed PDF before assembly,
+    # even when the caller only enabled OCR checkpoints. Extraction errors propagate.
     def extract_pages(input:, pages:, progress: nil)
       unless page_cache_enabled?
         @page_cache_stats = {
@@ -179,11 +193,20 @@ module PdfToLlmMd
       cache.verify_source!
       @page_cache_stats = stats.freeze
       documents
+    ensure
+      @visual_cache&.verify_source!
     end
 
+    # Selects OCR-only, full or disabled caching for this output directory.
+    # Invalid extraction refresh settings raise ArgumentError.
     def configure_page_cache!(output_dir)
       enabled = ENV.fetch("PDF_TO_LLM_PAGE_CACHE", "0")
       @page_cache_enabled = enabled == "1"
+      @visual_cache_enabled = @page_cache_enabled || enabled == "visual"
+      if enabled == "visual"
+        @page_cache_root = File.expand_path(".page-cache", output_dir)
+        return
+      end
 
       refresh_text = ENV.fetch("PDF_TO_LLM_REFRESH_PAGES", "")
       @page_cache_refresh_pages = refresh_text.split(",").reject(&:empty?).map do |value|
