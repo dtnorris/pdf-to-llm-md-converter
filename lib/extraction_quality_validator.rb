@@ -47,6 +47,16 @@ module PdfToLlmMd
           )
         end
 
+        if diagnostics.fetch("region_order_review_required", false)
+          reasons = Array(diagnostics["region_order_review_reasons"]).join("; ")
+          issues << issue(
+            page,
+            backend,
+            "native region order requires review: #{reasons}",
+            summary
+          )
+        end
+
         source_characters = integer_or_nil(diagnostics["source_native_characters"])
         if source_characters
           add_coverage_issue(

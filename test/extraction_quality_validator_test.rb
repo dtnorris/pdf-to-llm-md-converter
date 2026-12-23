@@ -86,6 +86,22 @@ class ExtractionQualityValidatorTest < Minitest::Test
     assert result.valid
   end
 
+  def test_native_region_review_blocks_a_ready_result
+    result = validate(
+      135 => extraction(
+        markdown: "Goblin Spinecleaver\nGoblin Underboss",
+        backend: "native-bbox",
+        diagnostics: {
+          "region_order_review_required" => true,
+          "region_order_review_reasons" => ["Caption association requires review"]
+        }
+      )
+    )
+
+    refute result.valid
+    assert_includes result.issues.first.reason, "Caption association requires review"
+  end
+
   private
 
   def validate(page_results)

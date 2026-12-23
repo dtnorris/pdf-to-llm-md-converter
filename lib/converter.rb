@@ -146,6 +146,7 @@ module PdfToLlmMd
       when "DoclingAdapter" then "docling"
       when "AppleVisionAdapter" then "apple-vision"
       when "AutoAdapter" then "auto"
+      when "NativeBboxAdapter" then "native-bbox"
       else
         name.empty? ? "unknown" : name.gsub(/Adapter\z/, "").downcase
       end

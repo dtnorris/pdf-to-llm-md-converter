@@ -13,6 +13,7 @@ require "auto_adapter"
 require "converter"
 require "conversion_receipt"
 require "docling_adapter"
+require "native_bbox_adapter"
 require "progress_reporter"
 
 options = {
@@ -58,8 +59,8 @@ parser = OptionParser.new do |opts|
 
   opts.on(
     "--backend BACKEND",
-    %w[auto docling apple-vision],
-    "Extraction backend: auto, docling, or apple-vision (default: config; normally auto)"
+    %w[auto docling apple-vision native-bbox],
+    "Extraction backend: auto, docling, apple-vision, or native-bbox (default: config; normally auto)"
   ) { |value| options[:backend] = value }
 
   opts.on(
@@ -87,7 +88,7 @@ begin
   config = YAML.safe_load_file(options[:config])
   backend = (options[:backend] || config.dig("converter", "adapter") || "auto").to_s
   required_tools = %w[pdfinfo qpdf]
-  required_tools << "pdftotext" if backend == "auto"
+  required_tools << "pdftotext" if %w[auto native-bbox].include?(backend)
   missing_tools = required_tools.reject do |tool|
     system("sh", "-c", 'command -v "$1" >/dev/null 2>&1', "sh", tool)
   end
@@ -107,6 +108,8 @@ begin
     PdfToLlmMd::AutoAdapter.new(config: config, docling_adapter: docling_adapter)
   when "docling"
     docling_adapter
+  when "native-bbox"
+    PdfToLlmMd::NativeBboxAdapter.new(config: config)
   when "apple-vision"
     PdfToLlmMd::AppleVisionAdapter.new(config: config).tap do |candidate|
       unless candidate.available?
