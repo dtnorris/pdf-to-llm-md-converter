@@ -1,0 +1,309 @@
+# frozen_string_literal: true
+
+require "cgi"
+require "minitest/autorun"
+require_relative "../lib/native_bbox_adapter"
+
+# Qualifies native region ordering without requiring a PDF or Poppler.
+class NativeBboxAdapterTest < Minitest::Test
+  def setup
+    @adapter = PdfToLlmMd::NativeBboxAdapter.new(config: {})
+  end
+
+  def test_stacked_bands_read_left_then_right_before_next_band
+    specs = stacked_specs
+    result = render(specs)
+
+    assert_equal "stacked", result.diagnostics.fetch("native_region_layout")
+    refute result.diagnostics.fetch("region_order_review_required")
+    assert_order(
+      result.markdown,
+      [
+        "Camel", "Beast of Burden", "Metabolic Reserves", "Stubborn",
+        "Deathhawk", "Armor Class 13", "Multiattack", "Beak"
+      ]
+    )
+    assert_equal normalized_alnum(raw_text(specs)).tally,
+      normalized_alnum(strip_markers(result.markdown)).tally
+  end
+
+  def test_large_internal_gap_without_region_heading_stays_in_stat_block
+    specs = stacked_specs
+    specs.insert(8, spec("ACTIONS", 309, 140, 12), spec("Action text", 309, 155, 12))
+    result = render(specs)
+
+    refute result.diagnostics.fetch("region_order_review_required")
+    assert_equal 4, result.diagnostics.fetch("native_region_count")
+    assert_order(result.markdown, ["Stubborn", "ACTIONS", "Action text", "Deathhawk"])
+  end
+
+  def test_side_by_side_reads_complete_left_column_before_right
+    result = render(side_by_side_specs)
+
+    assert_equal "side-by-side", result.diagnostics.fetch("native_region_layout")
+    assert result.diagnostics.fetch("region_order_review_required")
+    assert_order(
+      result.markdown,
+      [
+        "Snowfox", "Natural Camouflage", "Listen", "Familiar.",
+        "Swarm of Insects", "Multitudinous", "Distracting Buzz",
+        "Researched Options"
+      ]
+    )
+    assert_includes result.markdown, "role=unclassified-region"
+    assert_includes result.markdown, "review=required"
+  end
+
+  def test_repeated_label_is_a_separate_caption_candidate
+    result = render(caption_specs)
+    normalized = strip_markers(result.markdown).gsub(/[[:space:]]+/, " ")
+
+    assert_equal 2, normalized.scan(/Goblin Spinecleaver/i).length
+    assert_includes result.markdown, "role=image-caption-candidate"
+    tricksy = result.markdown.downcase.index("tricksy warrior")
+    caption = result.markdown.index("role=image-caption-candidate")
+    underboss = result.markdown.downcase.index("goblin underboss")
+    assert tricksy < caption
+    assert caption < underboss
+    review_reasons = result.diagnostics.fetch("region_order_review_reasons")
+    assert(review_reasons.any? { |reason| reason.include?("artwork") })
+    assert_order(
+      result.markdown,
+      ["Strong Grip", "Tricksy Warrior", "Multiattack", "Cowardly Commander", "Goblin Tactics"]
+    )
+  end
+
+  def test_reversed_xml_input_does_not_change_region_order
+    specs = side_by_side_specs
+    expected = render(specs).markdown
+    actual = render(specs.reverse, raw: raw_text(specs)).markdown
+
+    assert_equal expected, actual
+    assert_raises(Minitest::Assertion) do
+      assert_order(actual, ["Swarm of Insects", "Snowfox"])
+    end
+  end
+
+  def test_body_near_footer_is_not_reclassified_as_marginalia
+    specs = stacked_specs + [
+      spec("Body near footer", 309, 701, 12),
+      spec("Chapter footer", 57, 737, 12)
+    ]
+    result = render(specs)
+
+    refute result.diagnostics.fetch("region_order_review_required")
+    assert_equal 5, result.diagnostics.fetch("native_region_count")
+    assert_order(result.markdown, ["Beak", "Body near footer", "Chapter footer"])
+    assert_equal "marginalia", result.diagnostics.fetch("native_regions").last.fetch("role")
+  end
+
+  def test_missing_cr_support_fails_closed
+    specs = stacked_specs.reject { |spec| spec[:text].start_with?("CR ") }
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "CR/role/XP-supported"
+  end
+
+  def test_missing_role_support_fails_closed
+    specs = stacked_specs
+    specs[1] = spec("CR 1/2", 216, 70, 12)
+    specs[9] = spec("CR 4", 222, 322, 12)
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "CR/role/XP-supported"
+  end
+
+  def test_missing_xp_support_fails_closed
+    specs = stacked_specs.reject { |spec| spec[:text].match?(/\A\d[\d,]*\s+XP\z/) }
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "CR/role/XP-supported"
+  end
+
+  def test_ambiguous_xp_support_fails_closed
+    specs = stacked_specs
+    specs.insert(3, spec("100 XP", 260, 81.5, 12))
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "CR/role/XP-supported"
+  end
+
+  def test_single_stat_heading_fails_closed
+    specs = stacked_specs.select { |spec| spec[:y] < 300 }
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Expected two"
+  end
+
+  def test_ambiguous_heading_layout_fails_closed
+    specs = stacked_specs
+    specs[8] = spec("Deathhawk", 313, 318, 17)
+    specs[9] = spec("CR 4 Skirmisher", 480, 322, 12)
+    specs[10] = spec("1,100 XP", 508, 334.2, 12)
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Ambiguous stat-heading layout"
+  end
+
+  def test_cross_column_line_fails_closed
+    specs = side_by_side_specs + [spec("Span", 285, 150, 12)]
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "crosses the independent-column midpoint"
+  end
+
+  def test_insufficient_stacked_band_gap_fails_closed
+    specs = stacked_specs
+    specs[8] = spec("Deathhawk", 61, 140, 17)
+    specs[9] = spec("CR 4 Skirmisher", 222, 142, 12)
+    specs[10] = spec("1,100 XP", 250, 153.5, 12)
+    specs[11] = spec("Armor Class 13", 61, 155, 12)
+    specs[12] = spec("Multiattack", 309, 142, 12)
+    specs[13] = spec("Beak", 309, 158, 12)
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Insufficient stacked-band gap"
+  end
+
+  def test_raw_bbox_coverage_mismatch_fails_closed
+    specs = stacked_specs
+
+    error = assert_raises(PdfToLlmMd::AdapterError) do
+      render(specs, raw: "#{raw_text(specs)}\nUnexpected")
+    end
+    assert_includes error.message, "coverage mismatch"
+  end
+
+  def test_out_of_page_geometry_fails_closed
+    specs = stacked_specs
+    specs[0] = spec("Camel", -1, 65, 17)
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Invalid native word geometry"
+  end
+
+  private
+
+  # Renders synthetic line specifications through the public XHTML entry point.
+  def render(specs, raw: nil)
+    @adapter.render_xhtml(
+      xhtml: xml_page(specs),
+      raw_text: raw || raw_text(specs)
+    )
+  end
+
+  # Returns two stacked stat blocks with distinct left/right content.
+  def stacked_specs
+    [
+      spec("Camel", 61, 65, 17),
+      spec("CR 1/2 Controller", 216, 70, 12),
+      spec("100 XP", 260, 81.5, 12),
+      spec("Large Beast", 61, 82, 12),
+      spec("Metabolic Reserves", 309, 70, 12),
+      spec("Stubborn", 309, 96, 12),
+      spec("Armor Class 11", 61, 100, 12),
+      spec("Beast of Burden", 61, 115, 12),
+      spec("Deathhawk", 61, 318, 17),
+      spec("CR 4 Skirmisher", 222, 322, 12),
+      spec("1,100 XP", 250, 334.2, 12),
+      spec("Armor Class 13", 61, 335, 12),
+      spec("Multiattack", 309, 337, 12),
+      spec("Beak", 309, 353, 12)
+    ]
+  end
+
+  # Returns independent columns with lower separate regions in both columns.
+  def side_by_side_specs
+    [
+      spec("Snowfox", 61, 65, 17),
+      spec("CR 1/4 Ambusher", 211, 70, 12),
+      spec("50 XP", 251, 81.5, 12),
+      spec("Natural Camouflage", 61, 100, 12),
+      spec("Listen", 61, 115, 12),
+      spec("Variant:", 65, 200, 14.5),
+      spec("Familiar.", 65, 215, 12),
+      spec("Swarm of Insects", 313, 65, 17),
+      spec("CR 1/2 Soldier", 476, 70, 12),
+      spec("100 XP", 508, 81.5, 12),
+      spec("Multitudinous", 313, 100, 12),
+      spec("Distracting Buzz", 313, 115, 12),
+      spec("Researched Options", 317, 200, 14.5),
+      spec("Research text", 317, 215, 12)
+    ]
+  end
+
+  # Returns a repeated two-line caption and a separate right-column tactic.
+  def caption_specs
+    [
+      spec("Goblin Spinecleaver", 61.2, 65, 17),
+      spec("CR 1 Brute", 239, 70, 12),
+      spec("200 XP", 255, 81.5, 12),
+      spec("Strong Grip", 61, 100, 12),
+      spec("Tricksy Warrior", 61, 115, 12),
+      spec("Goblin Underboss", 313, 65, 17),
+      spec("CR 2 Support", 480, 70, 12),
+      spec("450 XP", 504, 81.5, 12),
+      spec("Multiattack", 313, 100, 12),
+      spec("Cowardly Commander", 313, 115, 12),
+      spec("Goblin", 67, 495, 12),
+      spec("Spinecleaver", 67, 506, 12),
+      spec("Goblin Tactics", 317, 578, 14.5),
+      spec("Tactics text", 317, 592, 12)
+    ]
+  end
+
+  # Builds one synthetic line specification.
+  def spec(text, x, y, height = 12)
+    { text: text, x: x, y: y, height: height }
+  end
+
+  # Serializes synthetic lines as Poppler-like XHTML words.
+  def xml_page(specs)
+    lines = specs.map do |line|
+      words = line.fetch(:text).split
+      x = line.fetch(:x).to_f
+      word_xml = words.map do |word|
+        width = word.length * 4.0
+        xml = <<~XML
+          <word xMin="#{x}" yMin="#{line.fetch(:y)}" xMax="#{x + width}" yMax="#{line.fetch(:y) + line.fetch(:height)}">#{CGI.escapeHTML(word)}</word>
+        XML
+        x += width + 4.0
+        xml
+      end.join
+      x_max = x - 4.0
+      <<~XML
+        <line xMin="#{line.fetch(:x)}" yMin="#{line.fetch(:y)}" xMax="#{x_max}" yMax="#{line.fetch(:y) + line.fetch(:height)}">#{word_xml}</line>
+      XML
+    end.join
+    <<~XML
+      <?xml version="1.0" encoding="UTF-8"?>
+      <doc><page width="594" height="783"><flow><block>#{lines}</block></flow></page></doc>
+    XML
+  end
+
+  # Returns raw text corresponding to synthetic line specifications.
+  def raw_text(specs)
+    specs.map { |line| line.fetch(:text) }.join("\n")
+  end
+
+  # Removes region comments before independent content comparisons.
+  def strip_markers(markdown)
+    markdown.gsub(/<!--.*?-->/m, "")
+  end
+
+  # Normalizes alphanumeric characters for an independent multiset check.
+  def normalized_alnum(text)
+    text.to_s.unicode_normalize(:nfkc).downcase.scan(/[[:alnum:]]/)
+  end
+
+  # Asserts that every anchor exists and occurs in the requested order.
+  def assert_order(markdown, anchors)
+    normalized = markdown.downcase
+    positions = anchors.map do |anchor|
+      index = normalized.index(anchor.downcase)
+      refute_nil index, "Missing anchor: #{anchor}"
+      index
+    end
+    assert_equal positions.sort, positions
+  end
+end
