@@ -9,7 +9,7 @@ require_relative "docling_adapter"
 require_relative "extraction_result"
 
 module PdfToLlmMd
-  # Orders two stat blocks from native Poppler word geometry without OCR.
+  # Orders supported stat blocks from native Poppler word geometry without OCR.
   # Ambiguous geometry or content coverage raises AdapterError; uncertain
   # semantic region roles are returned with review-required diagnostics.
   class NativeBboxAdapter
@@ -231,7 +231,7 @@ module PdfToLlmMd
       text.to_s.unicode_normalize(:nfkc).downcase.scan(/[[:alnum:]]/)
     end
 
-    # Finds exactly two tall headings with unique adjacent CR/role/XP support.
+    # Finds one or two tall headings with unique adjacent CR/role/XP support.
     def stat_headings(lines, page_width)
       heights = lines.map(&:height).sort
       raise AdapterError, "Native bbox page has no body lines" if heights.empty?
@@ -252,12 +252,13 @@ module PdfToLlmMd
       end
       headings = supports.select { |_candidate, pairs| pairs.length == 1 }.keys
       supported_pairs = headings.map { |heading| supports.fetch(heading).first }
-      return headings if headings.length == 2 && cr_lines.length == 2 &&
-        xp_lines.length == 2 && supported_pairs.map(&:first).uniq.length == 2 &&
-        supported_pairs.map(&:last).uniq.length == 2
+      count = headings.length
+      return headings if [1, 2].include?(count) && cr_lines.length == count &&
+        xp_lines.length == count && supported_pairs.map(&:first).uniq.length == count &&
+        supported_pairs.map(&:last).uniq.length == count
 
       raise AdapterError,
-            "Expected two uniquely CR/role/XP-supported stat headings; " \
+            "Expected one or two uniquely CR/role/XP-supported stat headings; " \
             "found #{headings.length} headings, #{cr_lines.length} CR/role lines, " \
             "and #{xp_lines.length} XP lines"
     end
@@ -281,8 +282,10 @@ module PdfToLlmMd
       matches.first if matches.length == 1
     end
 
-    # Classifies same-x stacked headings or same-y independent columns.
+    # Classifies a single heading, same-x stacked headings, or same-y independent columns.
     def layout_for(headings)
+      return { type: "single-stat-block", first: headings.first } if headings.one?
+
       by_vertical_position = headings.sort_by { |line| [line.y_min, line.x_min] }
       first, second = by_vertical_position
       if (first.y_min - second.y_min).abs <= HEADING_Y_TOLERANCE &&
@@ -301,13 +304,93 @@ module PdfToLlmMd
 
     # Builds ordered stat, separate, caption-candidate, and margin regions.
     def build_regions(body_lines, footer_lines, headings, layout, page_width)
-      regions = if layout.fetch(:type) == "stacked"
+      regions = case layout.fetch(:type)
+      when "single-stat-block"
+        single_stat_regions(body_lines, headings, layout.fetch(:first), page_width)
+      when "stacked"
         stacked_regions(body_lines, headings, layout, page_width)
       else
         side_by_side_regions(body_lines, headings, layout, page_width)
       end
       regions.concat(margin_regions(footer_lines))
       regions
+    end
+
+    # Proposes a single stat block and possible continuation before separate prose.
+    # The heading and every input line must remain covered. All single-block
+    # layouts require semantic review; geometry alone cannot prove ownership.
+    # Rejects midpoint-crossing lines and insufficient independent-column gaps.
+    def single_stat_regions(lines, headings, heading, page_width)
+      midpoint = page_width / 2.0
+      left, right = lines.partition { |line| line.x_max <= midpoint }
+      if right.any? { |line| line.x_min < midpoint }
+        raise AdapterError, "A line crosses the independent-column midpoint"
+      end
+      left, right = vertical_columns(lines, page_width) unless left.empty? || right.empty?
+
+      left_heading = left.include?(heading)
+      primary, other = left_heading ? [left, right] : [right, left]
+      primary_name, other_name = left_heading ? ["left", "right"] : ["right", "left"]
+      # Leave room for the nearby CR/XP metadata while isolating earlier prose.
+      cut = heading.y_min - heading.height
+      primary_before, primary_body = primary.partition { |line| line.y_min < cut }
+      other_before, other_body = other.partition { |line| line.y_min < cut }
+
+      primary_segments = single_segments(primary_body, headings)
+      main = primary_segments.shift
+      unless main && main.include?(heading)
+        raise AdapterError, "Single stat heading is outside its expected region"
+      end
+
+      regions = [single_review_region(
+        main, "stat-block", primary_name,
+        "Single stat-block layout requires semantic review"
+      )]
+      other_segments = single_segments(other_body, headings)
+      # A natural left-to-right continuation must start near the same vertical
+      # band. Content left of a right-column heading is not a continuation.
+      if left_heading && !other_segments.empty? &&
+          other_segments.first.first.y_min <= heading.y_min + 2 * heading.height
+        regions << single_review_region(
+          other_segments.shift, "stat-block-continuation-candidate", other_name,
+          "Single stat-block continuation requires semantic review"
+        )
+      end
+
+      [
+        [single_segments(primary_before, headings) + primary_segments, primary_name],
+        [single_segments(other_before, headings) + other_segments, other_name]
+      ].each do |segments, column|
+        segments.each do |segment|
+          regions << single_review_region(
+            segment, "unclassified-region", column,
+            "Separate single stat-block page content requires semantic review"
+          )
+        end
+      end
+      regions
+    end
+
+    # Split large gaps at heading-like boundaries, including tall sidebars;
+    # ordinary gaps within a stat block stay joined. Empty columns yield no regions.
+    def single_segments(lines, headings)
+      return [] if lines.empty?
+
+      candidates = segment_column(lines)
+      typical_height = median_height(lines)
+      candidates.drop(1).each_with_object([candidates.first]) do |segment, merged|
+        if caption_candidate?(segment, headings) || segment.first.height >= typical_height * 1.15
+          merged << segment
+        else
+          merged[-1] = merged[-1] + segment
+        end
+      end
+    end
+
+    # Construct a region with an explicit review reason for the existing receipt
+    # validator. No single-block region is automatically qualified for adoption.
+    def single_review_region(lines, role, column, reason)
+      { lines: lines, role: role, band: 1, column: column, review_reason: reason }
     end
 
     # Orders horizontal bands, then left/right columns within each band.
