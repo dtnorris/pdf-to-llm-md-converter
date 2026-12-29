@@ -128,11 +128,89 @@ class NativeBboxAdapterTest < Minitest::Test
     assert_includes error.message, "CR/role/XP-supported"
   end
 
-  def test_single_stat_heading_fails_closed
-    specs = stacked_specs.select { |spec| spec[:y] < 300 }
+  # Retain the primary block and aligned continuation before a separated sidebar.
+  def test_single_stat_heading_with_continuation_requires_review
+    specs = stacked_specs.select { |item| item[:y] < 300 }
+    specs += [spec("Coven Rules", 61, 210, 15), spec("Separate rule.", 61, 230)]
+    result = render(specs)
+
+    assert_equal "single-stat-block", result.diagnostics.fetch("native_region_layout")
+    assert result.diagnostics.fetch("region_order_review_required")
+    assert result.diagnostics.fetch("native_region_coverage_valid")
+    assert_equal ["stat-block", "stat-block-continuation-candidate", "unclassified-region"],
+      result.diagnostics.fetch("native_regions").map { |region| region.fetch("role") }
+    assert_order(result.markdown, ["Camel", "Beast of Burden", "Metabolic Reserves", "Stubborn", "Coven Rules"])
+    assert_equal normalized_alnum(raw_text(specs)).tally,
+      normalized_alnum(strip_markers(result.markdown)).tally
+    assert_equal result.markdown, render(specs.reverse, raw: raw_text(specs)).markdown
+  end
+
+  # Left-column prose is not assigned to a right-column stat block.
+  def test_single_right_column_heading_keeps_left_prose_separate
+    specs = side_by_side_specs.drop(7)
+    specs += [spec("Other Lore", 61, 70, 15), spec("Unrelated text.", 61, 90)]
+    result = render(specs)
+    regions = result.diagnostics.fetch("native_regions")
+
+    assert result.diagnostics.fetch("region_order_review_required")
+    assert_equal "right", regions.first.fetch("column")
+    assert_equal "stat-block", regions.first.fetch("role")
+    refute regions.any? { |region| region.fetch("role") == "stat-block-continuation-candidate" }
+    left = regions.select { |region| region.fetch("column") == "left" }
+    assert_equal ["unclassified-region"], left.map { |region| region.fetch("role") }
+    assert_order(result.markdown, ["Swarm of Insects", "Distracting Buzz", "Other Lore"])
+  end
+
+  # An earlier caption is not treated as the beginning of a lower stat block.
+  def test_single_lower_heading_keeps_earlier_content_separate
+    specs = stacked_specs.select { |item| item[:y] >= 300 }
+    specs += [spec("Artwork Note", 309, 65, 15), spec("Separate caption.", 309, 85)]
+    result = render(specs)
+
+    assert result.diagnostics.fetch("region_order_review_required")
+    assert_order(result.markdown, ["Deathhawk", "Multiattack", "Beak", "Artwork Note"])
+    assert_equal ["stat-block", "stat-block-continuation-candidate", "unclassified-region"],
+      result.diagnostics.fetch("native_regions").map { |region| region.fetch("role") }
+  end
+
+  # A single narrow column needs no companion column, but still requires review.
+  def test_single_narrow_column_requires_review
+    specs = stacked_specs.select { |item| item[:y] < 300 && item[:x] < 297 }
+    result = render(specs)
+
+    assert_equal "single-stat-block", result.diagnostics.fetch("native_region_layout")
+    assert result.diagnostics.fetch("region_order_review_required")
+    assert_equal ["stat-block"], result.diagnostics.fetch("native_regions").map { |region| region.fetch("role") }
+  end
+
+  # Do not admit a single heading accompanied by unmatched CR/XP evidence.
+  def test_single_heading_with_extra_cr_support_fails_closed
+    specs = stacked_specs.select { |item| item[:y] < 300 }
+    specs << spec("CR 4 Support", 220, 410)
 
     error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
-    assert_includes error.message, "Expected two"
+    assert_includes error.message, "CR/role/XP-supported"
+  end
+
+  # Geometry that crosses the midpoint remains unsafe for the bounded pilot.
+  def test_single_cross_column_line_fails_closed
+    specs = stacked_specs.select { |item| item[:y] < 300 }
+    specs << spec("Span", 285, 150)
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "crosses the independent-column midpoint"
+  end
+
+  # Three headings remain outside the supported layout family.
+  def test_three_stat_headings_fail_closed
+    specs = stacked_specs + [
+      spec("Third Unit", 61, 600, 17),
+      spec("CR 4 Support", 222, 605, 12),
+      spec("200 XP", 246, 616.5, 12)
+    ]
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "CR/role/XP-supported"
   end
 
   def test_ambiguous_heading_layout_fails_closed
