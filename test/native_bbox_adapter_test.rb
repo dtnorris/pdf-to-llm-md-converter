@@ -201,12 +201,126 @@ class NativeBboxAdapterTest < Minitest::Test
     assert_includes error.message, "crosses the independent-column midpoint"
   end
 
-  # Three headings remain outside the supported layout family.
-  def test_three_stat_headings_fail_closed
+  # Three full-width stacked bands are read in band order, left then right.
+  def test_three_stacked_stat_blocks_require_review
+    specs = stacked_specs + third_band_specs
+    result = render(specs)
+
+    assert_equal "three-stacked", result.diagnostics.fetch("native_region_layout")
+    assert_extended_review(result, specs)
+    assert_equal [1, 1, 2, 2, 3, 3],
+      result.diagnostics.fetch("native_regions").map { |region| region.fetch("band") }
+    assert_order(result.markdown, ["Camel", "Stubborn", "Deathhawk", "Beak", "Third Unit", "Third Action"])
+    assert_equal result.markdown, render(specs.reverse, raw: raw_text(specs)).markdown
+  end
+
+  # A lower band may instead contain two independent, slightly offset headings.
+  def test_upper_stacked_block_and_two_lower_columns_require_review
     specs = stacked_specs + [
-      spec("Third Unit", 61, 600, 17),
-      spec("CR 4 Support", 222, 605, 12),
-      spec("200 XP", 246, 616.5, 12)
+      spec("Third Unit", 313, 317, 17),
+      spec("CR 4 Support", 480, 321, 12),
+      spec("200 XP", 505, 332.5, 12),
+      spec("Third Armor", 313, 348, 12),
+      spec("Third Action", 313, 369, 12)
+    ]
+    # The existing right-column continuation of the second block becomes
+    # independent; no second-block text may remain in that column.
+    specs.reject! { |item| ["Multiattack", "Beak"].include?(item[:text]) }
+    specs << spec("Second Action", 61, 369, 12)
+    result = render(specs)
+
+    assert_equal "upper-stacked-lower-side-by-side", result.diagnostics.fetch("native_region_layout")
+    assert_extended_review(result, specs)
+    assert_equal [1, 1, 2, 2],
+      result.diagnostics.fetch("native_regions").map { |region| region.fetch("band") }
+    assert_order(result.markdown, ["Camel", "Stubborn", "Deathhawk", "Second Action", "Third Unit", "Third Action"])
+    assert_equal result.markdown, render(specs.reverse, raw: raw_text(specs)).markdown
+  end
+
+  # Two same-size aligned title fragments sharing a CR/XP pair render as one name.
+  def test_wrapped_title_is_joined_before_cr_and_xp
+    specs = wrapped_title_specs
+    result = render(specs)
+
+    assert_equal "stacked", result.diagnostics.fetch("native_region_layout")
+    assert_extended_review(result, specs)
+    assert_includes result.markdown, "Mountain Runner\nCR 1/2 Controller\n100 XP\nLarge Beast"
+    assert_equal result.markdown, render(specs.reverse, raw: raw_text(specs)).markdown
+  end
+
+  # Separated spanning prose stays unclassified and never enters the stat columns.
+  def test_wrapped_title_with_separate_trailing_cross_column_content
+    specs = wrapped_title_specs + [
+      spec("Separate centered quotation", 245, 410, 12),
+      spec("Attribution", 313, 424, 12)
+    ]
+    result = render(specs)
+
+    assert_extended_review(result, specs)
+    assert_order(result.markdown, ["Mountain Runner", "Deathhawk", "Beak", "Separate centered quotation", "Attribution"])
+    region = result.diagnostics.fetch("native_regions").last
+    assert_equal "unclassified-region", region.fetch("role")
+    assert_equal "spanning", region.fetch("column")
+    assert_equal 2, region.fetch("line_count")
+  end
+
+  # Spanning text inside a stat band must still fail closed.
+  def test_wrapped_title_with_cross_column_text_inside_band_fails_closed
+    specs = wrapped_title_specs + [spec("Span", 285, 150, 12)]
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "crosses the independent-column midpoint"
+  end
+
+  # Different left alignment cannot be silently joined to repair duplicate support.
+  def test_ambiguous_wrapped_title_fails_closed
+    specs = wrapped_title_specs
+    specs[1] = spec("Runner", 75, 79, 17)
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "CR/role/XP-supported"
+  end
+
+  # Nearby unrelated words between fragments may not be reordered or discarded.
+  def test_wrapped_title_with_interleaved_prose_fails_closed
+    specs = wrapped_title_specs + [spec("Unrelated", 61, 73, 12)]
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Wrapped stat title is split"
+  end
+
+  # A third band must contain two geometrically separated columns.
+  def test_incomplete_third_band_fails_closed
+    specs = stacked_specs + third_band_specs.reject { |item| item[:x] >= 297 }
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Both independent columns must contain lines"
+  end
+
+  # A third heading at an unsupported offset does not establish a layout.
+  def test_ambiguous_three_heading_layout_fails_closed
+    specs = stacked_specs + third_band_specs.map do |item|
+      item[:x] < 297 ? item.merge(x: item[:x] + 10) : item
+    end
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Ambiguous three-stat-heading layout"
+  end
+
+  # A long line reaching into the next band invalidates the full-width cut.
+  def test_three_stacked_insufficient_band_gap_fails_closed
+    specs = stacked_specs + third_band_specs + [spec("Late prose", 309, 583, 12)]
+
+    error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
+    assert_includes error.message, "Insufficient stacked-band gap"
+  end
+
+  # Four headings remain outside this pilot's explicitly bounded layout family.
+  def test_four_stat_headings_fail_closed
+    specs = stacked_specs + third_band_specs + [
+      spec("Fourth Unit", 313, 600, 17),
+      spec("CR 4 Support", 480, 605, 12),
+      spec("200 XP", 505, 616.5, 12)
     ]
 
     error = assert_raises(PdfToLlmMd::AdapterError) { render(specs) }
@@ -288,6 +402,38 @@ class NativeBboxAdapterTest < Minitest::Test
       spec("Multiattack", 309, 337, 12),
       spec("Beak", 309, 353, 12)
     ]
+  end
+
+  # Provides a third full-width stat band with distinct left/right content.
+  def third_band_specs
+    [
+      spec("Third Unit", 61, 600, 17),
+      spec("CR 4 Support", 222, 605, 12),
+      spec("200 XP", 246, 616.5, 12),
+      spec("Third Armor", 61, 631, 12),
+      spec("Third Action", 309, 610, 12),
+      spec("Third Ending", 309, 640, 12)
+    ]
+  end
+
+  # Creates two tall title lines with one shared adjacent CR/XP pair.
+  def wrapped_title_specs
+    specs = stacked_specs
+    specs[0] = spec("Mountain", 61, 65, 17)
+    specs[3] = spec("Large Beast", 61, 96, 12)
+    specs.insert(1, spec("Runner", 61, 79, 17))
+    specs
+  end
+
+  # Extended layouts must preserve all text and every non-margin review marker.
+  def assert_extended_review(result, specs)
+    assert result.diagnostics.fetch("region_order_review_required")
+    assert result.diagnostics.fetch("native_region_coverage_valid")
+    assert(result.diagnostics.fetch("native_regions").all? { |region| region.fetch("review_reason") })
+    assert_equal normalized_alnum(raw_text(specs)).tally,
+      normalized_alnum(strip_markers(result.markdown)).tally
+    assert_equal raw_text(specs).split.tally, strip_markers(result.markdown).split.tally
+    assert_equal specs.length, result.diagnostics.fetch("native_regions").sum { |region| region.fetch("line_count") }
   end
 
   # Returns independent columns with lower separate regions in both columns.

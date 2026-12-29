@@ -69,17 +69,29 @@ module PdfToLlmMd
       body_lines, footer_lines = lines.partition do |line|
         line.y_min < page_height * (1.0 - FOOTER_BAND_RATIO)
       end
-      headings = stat_headings(body_lines, page_width)
+      headings, wrapped_titles = stat_headings(body_lines, page_width)
       layout = layout_for(headings)
+      trailing_lines = []
+      if !wrapped_titles.empty? && layout.fetch(:type) == "stacked"
+        body_lines, trailing_lines = split_trailing_cross_column_region(body_lines, headings, page_width)
+      end
       regions = build_regions(
         body_lines,
         footer_lines,
         headings,
         layout,
-        page_width
+        page_width,
+        trailing_lines
       )
       assert_region_coverage!(lines, regions)
-      markdown = render_regions(regions, layout)
+      if headings.length == 3 || !wrapped_titles.empty?
+        regions.each do |region|
+          next if region[:role] == "marginalia"
+
+          region[:review_reason] ||= "Extended stat-block layout or wrapped heading requires semantic review"
+        end
+      end
+      markdown = render_regions(regions, layout, wrapped_titles)
       review_reasons = regions.filter_map { |region| region[:review_reason] }
       diagnostics = {
         "source_native_characters" => raw_characters,
@@ -231,7 +243,9 @@ module PdfToLlmMd
       text.to_s.unicode_normalize(:nfkc).downcase.scan(/[[:alnum:]]/)
     end
 
-    # Finds one or two tall headings with unique adjacent CR/role/XP support.
+    # Finds up to three tall headings with unique CR/role/XP support.
+    # Returns the original heading lines and a map of verified wrapped title
+    # fragments; original line identities and words remain intact for coverage.
     def stat_headings(lines, page_width)
       heights = lines.map(&:height).sort
       raise AdapterError, "Native bbox page has no body lines" if heights.empty?
@@ -250,17 +264,45 @@ module PdfToLlmMd
         end
         [candidate, pairs]
       end
-      headings = supports.select { |_candidate, pairs| pairs.length == 1 }.keys
-      supported_pairs = headings.map { |heading| supports.fetch(heading).first }
+      candidates = supports.select { |_candidate, pairs| pairs.length == 1 }.keys
+      groups = candidates.group_by { |heading| supports.fetch(heading).first }
+      headings = []
+      wrapped_titles = {}
+      groups.each do |pair, fragments|
+        if fragments.one?
+          headings << fragments.first
+        elsif wrapped_title?(fragments, pair)
+          first, second = fragments.sort_by(&:y_min)
+          headings << first
+          wrapped_titles[first] = second
+        end
+      end
       count = headings.length
-      return headings if [1, 2].include?(count) && cr_lines.length == count &&
-        xp_lines.length == count && supported_pairs.map(&:first).uniq.length == count &&
-        supported_pairs.map(&:last).uniq.length == count
+      extended = count == 3 || !wrapped_titles.empty?
+      return [headings, wrapped_titles] if (1..3).cover?(count) &&
+        groups.length == count && cr_lines.length == count && xp_lines.length == count &&
+        groups.keys.map(&:first).uniq.length == count && groups.keys.map(&:last).uniq.length == count &&
+        (!extended || supports.values.none? { |pairs| pairs.length > 1 })
 
       raise AdapterError,
-            "Expected one or two uniquely CR/role/XP-supported stat headings; " \
-            "found #{headings.length} headings, #{cr_lines.length} CR/role lines, " \
+            "Expected one to three uniquely CR/role/XP-supported stat headings; " \
+            "found #{candidates.length} heading candidates, #{cr_lines.length} CR/role lines, " \
             "and #{xp_lines.length} XP lines"
+    end
+
+    # Two fragments may share one CR/XP pair only when they form a tightly
+    # spaced, left-aligned, equal-height title. Other duplicate support fails closed.
+    def wrapped_title?(fragments, pair)
+      return false unless fragments.length == 2
+
+      first, second = fragments.sort_by(&:y_min)
+      cr_line, xp_line = pair
+      step = second.y_min - first.y_min
+      (first.x_min - second.x_min).abs <= HEADING_X_TOLERANCE &&
+        (first.height - second.height).abs <= HEADING_Y_TOLERANCE &&
+        step >= first.height * 0.65 && second.y_min <= first.y_max + HEADING_Y_TOLERANCE &&
+        first.y_min <= cr_line.y_min && cr_line.y_min < second.y_min &&
+        second.y_min <= xp_line.y_max
     end
 
     # Tests vertical overlap and bounded rightward CR support for a heading.
@@ -282,12 +324,14 @@ module PdfToLlmMd
       matches.first if matches.length == 1
     end
 
-    # Classifies a single heading, same-x stacked headings, or same-y independent columns.
+    # Classifies single, stacked, independent-column, and bounded three-heading layouts.
     def layout_for(headings)
       return { type: "single-stat-block", first: headings.first } if headings.one?
 
       by_vertical_position = headings.sort_by { |line| [line.y_min, line.x_min] }
       first, second = by_vertical_position
+      return three_heading_layout(by_vertical_position) if headings.length == 3
+
       if (first.y_min - second.y_min).abs <= HEADING_Y_TOLERANCE &&
           (first.x_max < second.x_min || second.x_max < first.x_min)
         left, right = headings.sort_by(&:x_min)
@@ -302,15 +346,44 @@ module PdfToLlmMd
       raise AdapterError, "Ambiguous stat-heading layout"
     end
 
+    # Classifies three headings as three aligned bands or an upper band followed
+    # by two independent lower columns. Other arrangements are not qualified.
+    def three_heading_layout(headings)
+      first, second, third = headings
+      positions = headings.map(&:x_min)
+      if positions.max - positions.min <= HEADING_X_TOLERANCE &&
+          first.y_max < second.y_min && second.y_max < third.y_min
+        return { type: "three-stacked", bands: headings.map { |heading| [heading] } }
+      end
+
+      left, right = [second, third].sort_by(&:x_min)
+      if first.y_max < [left.y_min, right.y_min].min &&
+          (first.x_min - left.x_min).abs <= HEADING_X_TOLERANCE &&
+          (left.y_min - right.y_min).abs <= HEADING_Y_TOLERANCE && left.x_max < right.x_min
+        return { type: "upper-stacked-lower-side-by-side", bands: [[first], [left, right]] }
+      end
+
+      raise AdapterError, "Ambiguous three-stat-heading layout"
+    end
+
     # Builds ordered stat, separate, caption-candidate, and margin regions.
-    def build_regions(body_lines, footer_lines, headings, layout, page_width)
+    def build_regions(body_lines, footer_lines, headings, layout, page_width, trailing_lines)
       regions = case layout.fetch(:type)
       when "single-stat-block"
         single_stat_regions(body_lines, headings, layout.fetch(:first), page_width)
-      when "stacked"
+      when "stacked", "three-stacked", "upper-stacked-lower-side-by-side"
         stacked_regions(body_lines, headings, layout, page_width)
       else
         side_by_side_regions(body_lines, headings, layout, page_width)
+      end
+      unless trailing_lines.empty?
+        regions << {
+          lines: trailing_lines.sort_by { |line| [line.y_min, line.x_min, line.xml_index] },
+          role: "unclassified-region",
+          band: regions.map { |region| region.fetch(:band) }.max + 1,
+          column: "spanning",
+          review_reason: "Separate cross-column trailing content requires semantic review"
+        }
       end
       regions.concat(margin_regions(footer_lines))
       regions
@@ -395,26 +468,24 @@ module PdfToLlmMd
 
     # Orders horizontal bands, then left/right columns within each band.
     def stacked_regions(lines, headings, layout, page_width)
-      upper, lower = horizontal_bands(lines, layout)
-      [[upper, layout.fetch(:first), 1], [lower, layout.fetch(:second), 2]].flat_map do |band_lines, heading, band|
+      groups = layout.fetch(:bands) { [[layout.fetch(:first)], [layout.fetch(:second)]] }
+      bands = horizontal_bands(lines, groups)
+      bands.zip(groups).each_with_index.flat_map do |(band_lines, band_headings), index|
         raise AdapterError, "Stat heading is outside its expected band" unless
-          band_lines.any? { |line| line.xml_index == heading.xml_index }
+          band_headings.all? { |heading| band_lines.include?(heading) }
 
         left, right = vertical_columns(band_lines, page_width)
-        heading_side = if left.any? { |line| line.xml_index == heading.xml_index }
-          :left
-        elsif right.any? { |line| line.xml_index == heading.xml_index }
-          :right
-        else
-          raise AdapterError, "Stat heading is outside both columns"
+        left_headings = band_headings.select { |heading| left.include?(heading) }
+        right_headings = band_headings.select { |heading| right.include?(heading) }
+        unless left_headings.length <= 1 && right_headings.length <= 1 &&
+            left_headings.length + right_headings.length == band_headings.length
+          raise AdapterError, "Ambiguous stat heading ownership in stacked band"
         end
 
         column_regions(
-          left, headings, band: band, column: "left",
-          heading: heading_side == :left ? heading : nil
+          left, headings, band: index + 1, column: "left", heading: left_headings.first
         ) + column_regions(
-          right, headings, band: band, column: "right",
-          heading: heading_side == :right ? heading : nil
+          right, headings, band: index + 1, column: "right", heading: right_headings.first
         )
       end
     end
@@ -431,24 +502,46 @@ module PdfToLlmMd
       )
     end
 
-    # Splits two stacked bands only at a verified full-width whitespace gap.
-    def horizontal_bands(lines, layout)
-      lower_heading = layout.fetch(:second)
-      upper_candidates = lines.select { |line| line.y_min < lower_heading.y_min }
-      upper_max = upper_candidates.map(&:y_max).max
-      raise AdapterError, "Missing upper band geometry" unless upper_max
+    # Splits stacked bands at verified full-width whitespace gaps before each
+    # lower heading group. Rejects any line that crosses a cut.
+    def horizontal_bands(lines, groups)
+      remaining = lines
+      bands = groups.drop(1).map do |group|
+        lower_y = group.map(&:y_min).min
+        upper_candidates = remaining.select { |line| line.y_min < lower_y }
+        upper_max = upper_candidates.map(&:y_max).max
+        raise AdapterError, "Missing upper band geometry" unless upper_max
 
-      gap = lower_heading.y_min - upper_max
-      raise AdapterError, "Insufficient stacked-band gap: #{gap.round(4)}" if gap < MINIMUM_BAND_GAP
+        gap = lower_y - upper_max
+        raise AdapterError, "Insufficient stacked-band gap: #{gap.round(4)}" if gap < MINIMUM_BAND_GAP
 
-      cut = (upper_max + lower_heading.y_min) / 2.0
-      upper = lines.select { |line| line.y_max <= cut }
-      lower = lines.select { |line| line.y_min >= cut }
-      unless upper.length + lower.length == lines.length
-        raise AdapterError, "A line crosses the stacked-band cut"
+        cut = (upper_max + lower_y) / 2.0
+        upper, remaining = remaining.partition { |line| line.y_max <= cut }
+        if remaining.any? { |line| line.y_min < cut }
+          raise AdapterError, "A line crosses the stacked-band cut"
+        end
+
+        upper
       end
+      bands << remaining
+    end
 
-      [upper, lower]
+    # For a newly supported wrapped-title stacked page, isolate a trailing
+    # cross-column region only after all headings and a full-width gap. If no
+    # such cut is proved, the normal independent-column check rejects the page.
+    def split_trailing_cross_column_region(lines, headings, page_width)
+      midpoint = page_width / 2.0
+      crossing = lines.select { |line| line.x_min < midpoint && line.x_max > midpoint }
+      return [lines, []] if crossing.empty?
+
+      start_y = crossing.map(&:y_min).min
+      preceding, trailing = lines.partition { |line| line.y_min < start_y }
+      return [lines, []] unless headings.all? { |heading| preceding.include?(heading) }
+
+      upper_max = preceding.map(&:y_max).max
+      return [lines, []] unless upper_max && start_y - upper_max >= MINIMUM_BAND_GAP
+
+      [preceding, trailing]
     end
 
     # Splits left/right columns only when no line crosses the page midpoint.
@@ -578,8 +671,32 @@ module PdfToLlmMd
       end
     end
 
-    # Emits every region with stable geometry markers and every line once.
-    def render_regions(regions, layout)
+    # Renders verified wrapped title fragments together before their CR/XP
+    # metadata, while retaining both original input lines in region diagnostics.
+    # Rejects fragments separated by unrelated content or assigned to different regions.
+    def region_text(lines, wrapped_titles)
+      fragments = wrapped_titles.values
+      wrapped_titles.each do |first, second|
+        next unless lines.include?(first) || lines.include?(second)
+
+        first_index = lines.index(first)
+        second_index = lines.index(second)
+        unless first_index && second_index && first_index < second_index &&
+            lines[(first_index + 1)...second_index].all? { |line| line.text.match?(CR_ROLE_PATTERN) }
+          raise AdapterError, "Wrapped stat title is split by unrelated content or regions"
+        end
+      end
+
+      lines.filter_map do |line|
+        next if fragments.include?(line)
+
+        second = wrapped_titles[line]
+        second ? "#{line.text} #{second.text}" : line.text
+      end
+    end
+
+    # Emits every region with stable geometry markers and every input word once.
+    def render_regions(regions, layout, wrapped_titles)
       rendered = regions.each_with_index.map do |region, index|
         region[:id] = index + 1
         lines = region.fetch(:lines)
@@ -597,7 +714,7 @@ module PdfToLlmMd
         attributes << "review=required" if region[:review_reason]
         ([
           "<!-- NATIVE REGION #{attributes.join(' ')} -->",
-          *lines.map(&:text),
+          *region_text(lines, wrapped_titles),
           "<!-- /NATIVE REGION -->"
         ]).join("\n")
       end
