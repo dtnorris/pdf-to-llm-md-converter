@@ -66,6 +66,11 @@ An extraction cache namespace is derived from:
 - requested adapter identity (`auto`, `docling`, `apple-vision`, or the adapter
   class identity for a programmatic caller).
 
+The direct source-page native-bbox path uses the versioned extraction cache
+identity `native-bbox:source-page-v1`. Earlier native-bbox checkpoints are not
+reused in that namespace; they remain intact. Backend labels in conversion
+receipts, other extraction namespaces and printed-page OCR reuse are unchanged.
+
 Each checkpoint carries its identity and a SHA-256 of its Markdown or visual
 OCR candidates. Invalid or corrupt entries become cache misses.
 

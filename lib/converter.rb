@@ -185,32 +185,12 @@ module PdfToLlmMd
             loop do
               page = queue.pop(true)
     
-              page_pdf = extract_page(
+              extraction = extract_page_document(
                 input: input,
                 page: page,
-                tmpdir: tmpdir
+                tmpdir: tmpdir,
+                adapter: @adapter
               )
-    
-              page_output = File.join(
-                tmpdir,
-                "docling-page-#{format('%04d', page)}"
-              )
-    
-              extraction = if @adapter.respond_to?(:convert_with_metadata)
-                @adapter.convert_with_metadata(
-                  input: page_pdf,
-                  output_dir: page_output
-                )
-              else
-                ExtractionResult.new(
-                  markdown: @adapter.convert(
-                    input: page_pdf,
-                    output_dir: page_output
-                  ),
-                  backend: adapter_name(@adapter),
-                  diagnostics: {}.freeze
-                )
-              end
     
               mutex.synchronize do
                 documents[page] = extraction.markdown
@@ -232,6 +212,31 @@ module PdfToLlmMd
     
         workers.each(&:join)
         documents
+      end
+    end
+
+    # Returns an ExtractionResult for one selected physical page.
+    # Native source-page adapters opt into direct extraction; other adapters retain
+    # the existing QPDF isolation and validation. Extraction errors propagate.
+    def extract_page_document(input:, page:, tmpdir:, adapter:)
+      page_output = File.join(tmpdir, "docling-page-#{format('%04d', page)}")
+      if adapter.respond_to?(:convert_page_with_metadata)
+        return adapter.convert_page_with_metadata(
+          input: input,
+          page: page,
+          output_dir: page_output
+        )
+      end
+
+      page_pdf = extract_page(input: input, page: page, tmpdir: tmpdir)
+      if adapter.respond_to?(:convert_with_metadata)
+        adapter.convert_with_metadata(input: page_pdf, output_dir: page_output)
+      else
+        ExtractionResult.new(
+          markdown: adapter.convert(input: page_pdf, output_dir: page_output),
+          backend: adapter_name(adapter),
+          diagnostics: {}.freeze
+        )
       end
     end
 

@@ -48,17 +48,21 @@ module PdfToLlmMd
       convert_with_metadata(input: input, output_dir: output_dir).markdown
     end
 
-    # Extracts native text and returns Markdown plus auditable diagnostics.
+    # Extracts one isolated PDF page and returns Markdown plus auditable diagnostics.
     # Raises AdapterError when Poppler fails or the page is unsafe to order.
     def convert_with_metadata(input:, output_dir:)
-      xhtml, raw_text = extract_native_text(input)
-      result = render_xhtml(xhtml: xhtml, raw_text: raw_text)
-      FileUtils.mkdir_p(output_dir)
-      File.write(
-        File.join(output_dir, "native-bbox-diagnostics.json"),
-        JSON.pretty_generate(result.diagnostics) + "\n"
-      )
-      result
+      extract_and_render(input: input, output_dir: output_dir)
+    end
+
+    # Extracts a positive physical page directly from the original PDF.
+    # Returns the ordinary ExtractionResult, recording the requested source page.
+    # Invalid page numbers raise ArgumentError; extraction and coverage errors propagate.
+    def convert_page_with_metadata(input:, page:, output_dir:)
+      unless page.is_a?(Integer) && page.positive?
+        raise ArgumentError, "PDF page must be a positive integer"
+      end
+
+      extract_and_render(input: input, output_dir: output_dir, page: page)
     end
 
     # Orders preserved bbox XHTML and verifies it against native raw text.
@@ -116,14 +120,36 @@ module PdfToLlmMd
 
     private
 
-    # Runs the two existing Poppler text extractors on one isolated PDF page.
-    def extract_native_text(input)
+    # Renders one isolated or explicitly selected source page and writes diagnostics.
+    # Extraction, unsafe geometry, coverage and I/O errors propagate.
+    def extract_and_render(input:, output_dir:, page: nil)
+      xhtml, raw_text = extract_native_text(input, page: page)
+      result = render_xhtml(xhtml: xhtml, raw_text: raw_text)
+      if page
+        result = ExtractionResult.new(
+          markdown: result.markdown,
+          backend: result.backend,
+          diagnostics: result.diagnostics.merge("native_source_pdf_page" => page).freeze
+        )
+      end
+      FileUtils.mkdir_p(output_dir)
+      File.write(
+        File.join(output_dir, "native-bbox-diagnostics.json"),
+        JSON.pretty_generate(result.diagnostics) + "\n"
+      )
+      result
+    end
+
+    # Runs both Poppler extractors against the same single physical page.
+    # Without a page range the input must already contain one page.
+    def extract_native_text(input, page: nil)
       path = File.expand_path(input)
+      page_args = page ? ["-f", page.to_s, "-l", page.to_s] : []
       xhtml, bbox_error, bbox_status = Open3.capture3(
-        "pdftotext", "-bbox-layout", "-cropbox", "-enc", "UTF-8", path, "-"
+        "pdftotext", *page_args, "-bbox-layout", "-cropbox", "-enc", "UTF-8", path, "-"
       )
       raw_text, raw_error, raw_status = Open3.capture3(
-        "pdftotext", "-raw", "-enc", "UTF-8", path, "-"
+        "pdftotext", *page_args, "-raw", "-enc", "UTF-8", path, "-"
       )
       unless bbox_status.success? && raw_status.success? &&
           !xhtml.empty? && !raw_text.empty?
