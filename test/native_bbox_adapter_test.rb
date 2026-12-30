@@ -1,10 +1,16 @@
 # frozen_string_literal: true
 
 require "cgi"
+require "digest"
 require "minitest/autorun"
+require "minitest/mock"
+require "rbconfig"
+require "tmpdir"
+require "yaml"
 require_relative "../lib/native_bbox_adapter"
+require_relative "../lib/page_extraction_cache"
 
-# Qualifies native region ordering without requiring a PDF or Poppler.
+# Qualifies native ordering and source-page routing with synthetic Poppler output.
 class NativeBboxAdapterTest < Minitest::Test
   def setup
     @adapter = PdfToLlmMd::NativeBboxAdapter.new(config: {})
@@ -374,7 +380,333 @@ class NativeBboxAdapterTest < Minitest::Test
     assert_includes error.message, "Invalid native word geometry"
   end
 
+  # Minimal process status for synthetic Poppler success and failure.
+  ProcessStatus = Struct.new(:exitstatus) do
+    def success?
+      exitstatus.zero?
+    end
+  end
+
+  def test_direct_and_isolated_page_entry_points_preserve_rendering
+    specs = stacked_specs
+    expected = render(specs)
+
+    Dir.mktmpdir do |tmpdir|
+      input = File.join(tmpdir, "source.pdf")
+      [nil, 58].each do |page|
+        calls = []
+        capture = lambda do |*command|
+          calls << command
+          text = command.include?("-bbox-layout") ? xml_page(specs) : raw_text(specs)
+          [text, "", ProcessStatus.new(0)]
+        end
+
+        output_dir = File.join(tmpdir, page ? "direct" : "isolated")
+        result = nil
+        Open3.stub(:capture3, capture) do
+          result = if page
+            @adapter.convert_page_with_metadata(input: input, page: page, output_dir: output_dir)
+          else
+            @adapter.convert_with_metadata(input: input, output_dir: output_dir)
+          end
+        end
+
+        range = page ? ["-f", "58", "-l", "58"] : []
+        assert_equal [
+          ["pdftotext", *range, "-bbox-layout", "-cropbox", "-enc", "UTF-8", input, "-"],
+          ["pdftotext", *range, "-raw", "-enc", "UTF-8", input, "-"]
+        ], calls
+        assert_equal expected.markdown, result.markdown
+        assert_equal expected.backend, result.backend
+        diagnostics = page ? expected.diagnostics.merge("native_source_pdf_page" => page) : expected.diagnostics
+        assert_equal diagnostics, result.diagnostics
+        assert_equal diagnostics, JSON.parse(File.read(File.join(output_dir, "native-bbox-diagnostics.json")))
+      end
+    end
+  end
+
+  def test_direct_source_page_rejects_invalid_page_without_starting_poppler
+    capture = ->(*_command) { flunk "Unexpected Poppler invocation for invalid page" }
+    Open3.stub(:capture3, capture) do
+      [nil, 0, -1, 1.5, "58"].each do |page|
+        assert_raises(ArgumentError) do
+          @adapter.convert_page_with_metadata(input: "source.pdf", page: page, output_dir: "unused")
+        end
+      end
+    end
+  end
+
+  def test_direct_source_page_rejects_failed_empty_multiple_or_mismatched_output
+    specs = stacked_specs
+    bbox = xml_page(specs)
+    raw = raw_text(specs)
+    second_page = bbox[/<page .*?<\/page>/m]
+    refute_nil second_page
+    cases = [
+      [bbox, raw, 3, 0, "Native bbox extraction failed"],
+      [bbox, raw, 0, 3, "Native bbox extraction failed"],
+      ["", raw, 0, 0, "Native bbox extraction failed"],
+      [bbox, "", 0, 0, "Native bbox extraction failed"],
+      ["<doc/>", raw, 0, 0, "Expected exactly one bbox page"],
+      [bbox.sub("</doc>", "#{second_page}</doc>"), raw, 0, 0, "Expected exactly one bbox page"],
+      [bbox, "#{raw}\nUnexpected", 0, 0, "coverage mismatch"]
+    ]
+
+    Dir.mktmpdir do |tmpdir|
+      cases.each_with_index do |(xhtml, text, bbox_exit, raw_exit, message), index|
+        capture = lambda do |*command|
+          command.include?("-bbox-layout") ? [xhtml, "", ProcessStatus.new(bbox_exit)] : [text, "", ProcessStatus.new(raw_exit)]
+        end
+        output_dir = File.join(tmpdir, "case-#{index}")
+        error = nil
+        Open3.stub(:capture3, capture) do
+          error = assert_raises(PdfToLlmMd::AdapterError) do
+            @adapter.convert_page_with_metadata(input: "source.pdf", page: 58, output_dir: output_dir)
+          end
+        end
+        assert_includes error.message, message
+        refute File.exist?(output_dir)
+      end
+    end
+  end
+
+  def test_native_bbox_cli_ranges_bind_output_and_receipt_to_original_pdf
+    Dir.mktmpdir do |tmpdir|
+      fixture = source_page_cli_fixture(tmpdir)
+      stdout, stderr, status = run_source_page_cli(fixture, last: 59)
+      assert status.success?, "#{stdout}\n#{stderr}"
+      assert_equal %w[bbox:58 raw:58 bbox:59 raw:59], File.readlines(fixture.fetch(:log), chomp: true)
+      receipt = source_page_receipt(fixture)
+      assert_equal "ready", receipt.fetch("state")
+      assert_equal({ "first" => 58, "last" => 59, "count" => 2 }, receipt.fetch("page_range"))
+      assert_equal fixture.fetch(:input), receipt.dig("source", "path")
+      assert_equal Digest::SHA256.file(fixture.fetch(:input)).hexdigest, receipt.dig("source", "sha256")
+      output = fixture.fetch(:markdown)
+      assert_equal output, receipt.dig("output", "path")
+      assert_equal Digest::SHA256.file(output).hexdigest, receipt.dig("output", "sha256")
+      markdown = File.read(output)
+      [58, 59].each do |page|
+        assert_includes markdown, "<!-- PDF Page #{page} -->\n<!-- Printed Page #{page - 7} -->"
+        assert_includes markdown, render(source_page_specs(page)).markdown
+        diagnostics = receipt.dig("extraction_quality", "pages", page.to_s)
+        assert_equal "native-bbox", diagnostics.fetch("backend")
+        assert_equal page, diagnostics.fetch("native_source_pdf_page")
+        assert diagnostics.fetch("raw_bbox_character_multiset_match")
+        assert diagnostics.fetch("native_region_coverage_valid")
+      end
+      refute_includes markdown, "<!-- PDF Page 1 -->"
+      refute File.directory?(File.join(fixture.fetch(:output), ".page-cache"))
+    end
+  end
+
+  def test_native_bbox_cli_keeps_fail_closed_and_review_exit_states
+    Dir.mktmpdir do |tmpdir|
+      fixture = source_page_cli_fixture(tmpdir)
+      stdout, stderr, status = run_source_page_cli(fixture, first: 61, last: 61)
+      assert_equal 1, status.exitstatus, "#{stdout}\n#{stderr}"
+      assert_includes stderr, "Page range must be within"
+      refute File.exist?(fixture.fetch(:log))
+      refute File.exist?(fixture.fetch(:receipt))
+
+      stdout, stderr, status = run_source_page_cli(fixture, env: { "TEST_FAIL_KIND" => "raw" })
+      assert_equal 1, status.exitstatus, "#{stdout}\n#{stderr}"
+      assert_includes stderr, "Native bbox extraction failed (bbox=0, raw=3)"
+      refute File.exist?(fixture.fetch(:receipt))
+      refute File.exist?(fixture.fetch(:markdown))
+
+      stdout, stderr, status = run_source_page_cli(fixture, first: 60, last: 60)
+      assert_equal 2, status.exitstatus, "#{stdout}\n#{stderr}"
+      receipt = source_page_receipt(fixture)
+      assert_equal "needs_page_review", receipt.fetch("state")
+      refute receipt.fetch("downstream_ready")
+      diagnostics = receipt.dig("extraction_quality", "pages", "60")
+      assert_equal 60, diagnostics.fetch("native_source_pdf_page")
+      assert diagnostics.fetch("region_order_review_required")
+      assert diagnostics.fetch("raw_bbox_character_multiset_match")
+      assert diagnostics.fetch("native_region_coverage_valid")
+      assert_equal %w[bbox:58 raw:58 bbox:60 raw:60], File.readlines(fixture.fetch(:log), chomp: true)
+    end
+  end
+
+  def test_native_bbox_cached_cli_does_not_reuse_old_isolated_namespace
+    Dir.mktmpdir do |tmpdir|
+      fixture = source_page_cli_fixture(tmpdir)
+      old_cache = PdfToLlmMd::PageExtractionCache.new(
+        root: File.join(fixture.fetch(:output), ".page-cache"),
+        input_path: fixture.fetch(:input),
+        settings_sha256: Digest::SHA256.file(fixture.fetch(:config)).hexdigest,
+        adapter: "native-bbox"
+      )
+      old_cache.store(58, PdfToLlmMd::ExtractionResult.new(
+        markdown: "legacy isolated extraction",
+        backend: "native-bbox",
+        diagnostics: {}
+      ))
+
+      stdout, stderr, status = run_source_page_cli(fixture, cached: true)
+      assert status.success?, "#{stdout}\n#{stderr}"
+      assert_includes stdout, "Page cache: 0 hit(s), 1 miss(es), 0 refreshed"
+      assert_equal %w[bbox:58 raw:58], File.readlines(fixture.fetch(:log), chomp: true)
+      assert_equal 58, source_page_receipt(fixture).dig("extraction_quality", "pages", "58", "native_source_pdf_page")
+      assert_equal "legacy isolated extraction", old_cache.fetch(58).markdown
+
+      stdout, stderr, status = run_source_page_cli(fixture, cached: true, env: { "TEST_FAIL_KIND" => "raw" })
+      assert status.success?, "#{stdout}\n#{stderr}"
+      assert_includes stdout, "Page cache: 1 hit(s), 0 miss(es), 0 refreshed"
+      assert_equal %w[bbox:58 raw:58], File.readlines(fixture.fetch(:log), chomp: true)
+
+      # A targeted non-native refresh still follows QPDF isolation.
+      stdout, stderr, status = run_source_page_cli(
+        fixture, cached: true, env: { "TEST_QPDF_EXIT" => "0" },
+        extra: ["--refresh-page", "58", "--refresh-page-backend", "58=docling"]
+      )
+      assert status.success?, "#{stdout}\n#{stderr}"
+      assert_equal "docling", source_page_receipt(fixture).dig("extraction_quality", "pages", "58", "backend")
+      assert_equal %w[bbox:58 raw:58 qpdf:58 qpdf-check:58 layout:58 docling:58],
+        File.readlines(fixture.fetch(:log), chomp: true)
+    end
+  end
+
+  def test_non_native_cli_retains_qpdf_warning_failure_and_isolation
+    Dir.mktmpdir do |tmpdir|
+      fixture = source_page_cli_fixture(tmpdir)
+      stdout, stderr, status = run_source_page_cli(fixture, backend: "docling")
+      assert_equal 1, status.exitstatus, "#{stdout}\n#{stderr}"
+      assert_includes stderr, "Page extraction failed for page 58"
+      assert_includes stderr, "Exit status: 3"
+      assert_equal ["qpdf:58"], File.readlines(fixture.fetch(:log), chomp: true)
+      refute File.exist?(fixture.fetch(:receipt))
+
+      stdout, stderr, status = run_source_page_cli(fixture, backend: "docling", env: { "TEST_QPDF_EXIT" => "0" })
+      assert status.success?, "#{stdout}\n#{stderr}"
+      assert_equal "docling", source_page_receipt(fixture).dig("extraction_quality", "pages", "58", "backend")
+      assert_equal %w[qpdf:58 qpdf:58 qpdf-check:58 layout:58 docling:58],
+        File.readlines(fixture.fetch(:log), chomp: true)
+    end
+  end
+
   private
+
+  # Distinct synthetic page text exposes wrong-page selection; page 60 needs review.
+  def source_page_specs(page)
+    return side_by_side_specs if page == 60
+
+    specs = stacked_specs
+    specs[-1] = spec("Selected physical page #{page}", 309, 353, 12)
+    specs
+  end
+
+  # Creates a source and external-tool fakes; the real CLI, adapter, converter,
+  # cache, assembly and receipt code run without external PDF dependencies.
+  def source_page_cli_fixture(tmpdir)
+    tools = File.join(tmpdir, "tools")
+    FileUtils.mkdir_p(tools)
+    input = File.join(tmpdir, "source with spaces.pdf")
+    config = File.join(tmpdir, "config.yml")
+    output = File.join(tmpdir, "output")
+    log = File.join(tmpdir, "tool-calls")
+    markdown = File.join(output, "probe_LLM_Edition.md")
+    File.write(input, "%PDF synthetic source")
+    File.write(config, {
+      "converter" => {
+        "command" => 'test-docling "%{input}" "%{output_dir}"',
+        "timeout_seconds" => 10
+      },
+      "processing" => { "parallel_workers" => 1 },
+      "output" => { "filename_suffix" => "_LLM_Edition.md", "include_front_matter" => true },
+      "validation" => {
+        "require_page_markers" => true, "minimum_characters_per_page" => 20,
+        "maximum_blank_page_ratio" => 0.0, "flag_patterns" => []
+      }
+    }.to_yaml)
+    [58, 59, 60].each do |page|
+      specs = source_page_specs(page)
+      File.write(File.join(tmpdir, "#{page}.bbox"), xml_page(specs))
+      File.write(File.join(tmpdir, "#{page}.raw"), raw_text(specs))
+    end
+
+    write_cli_tool(tools, "pdfinfo", <<~'SH')
+      test "$#" -eq 1 && test "$1" = "$TEST_SOURCE" || exit 9
+      printf 'Pages: 60\n'
+    SH
+    write_cli_tool(tools, "pdftotext", <<~'SH')
+      if test "$1" = "-layout"; then
+        test "$#" -eq 3 && test "${2##*/}" = "page-58.pdf" && test "$3" = "-" || exit 9
+        test -f "$2" || exit 9
+        printf 'layout:58\n' >>"$TEST_LOG"
+        printf 'Sufficient native text in the isolated test page\n'
+        exit 0
+      fi
+      test "$1" = "-f" && test "$3" = "-l" && test "$2" = "$4" || exit 9
+      page="$2"
+      shift 4
+      case "$1" in
+        -raw) kind=raw; shift ;;
+        -bbox-layout) kind=bbox; shift; test "$1" = "-cropbox" || exit 9; shift ;;
+        *) exit 9 ;;
+      esac
+      test "$#" -eq 4 && test "$1" = "-enc" && test "$2" = "UTF-8" &&
+        test "$3" = "$TEST_SOURCE" && test "$4" = "-" || exit 9
+      printf '%s:%s\n' "$kind" "$page" >>"$TEST_LOG"
+      cat "$TEST_FIXTURES/$page.$kind"
+      if test "${TEST_FAIL_KIND:-}" = "$kind"; then exit 3; fi
+    SH
+    write_cli_tool(tools, "qpdf", <<~'SH')
+      if test "$1" = "--check"; then
+        test "$#" -eq 2 && test "${2##*/}" = "page-58.pdf" && test -f "$2" || exit 9
+        printf 'qpdf-check:58\n' >>"$TEST_LOG"
+        exit 0
+      fi
+      test "$#" -eq 6 && test "$1" = "$TEST_SOURCE" && test "$2" = "--pages" &&
+        test "$3" = "." && test "$4" = "58" && test "$5" = "--" || exit 9
+      printf 'qpdf:%s\n' "$4" >>"$TEST_LOG"
+      printf 'synthetic isolated page\n' >"$6"
+      exit "${TEST_QPDF_EXIT:-3}"
+    SH
+    write_cli_tool(tools, "test-docling", <<~'SH')
+      test "$#" -eq 2 && test "${1##*/}" = "page-58.pdf" && test -f "$1" || exit 9
+      printf 'docling:58\n' >>"$TEST_LOG"
+      printf 'Legacy isolated page conversion result\n' >"$2/page-58.md"
+    SH
+
+    {
+      input: input, config: config, output: output, markdown: markdown, log: log,
+      receipt: File.join(output, "probe_LLM_Edition.conversion-receipt.json"),
+      env: {
+        "PATH" => "#{tools}:#{ENV.fetch("PATH")}",
+        "TEST_SOURCE" => input, "TEST_LOG" => log, "TEST_FIXTURES" => tmpdir,
+        "TEST_QPDF_EXIT" => nil, "TEST_FAIL_KIND" => nil,
+        "PDF_TO_LLM_PAGE_CACHE" => nil, "PDF_TO_LLM_PAGE_CACHE_DIR" => nil,
+        "PDF_TO_LLM_PAGE_CACHE_REPORT" => nil, "PDF_TO_LLM_REFRESH_PAGES" => nil,
+        "PDF_TO_LLM_REFRESH_PAGE_BACKENDS" => nil
+      }
+    }
+  end
+
+  # Installs an executable test tool in an isolated fixture directory.
+  def write_cli_tool(tools, name, body)
+    path = File.join(tools, name)
+    File.write(path, "#!/bin/sh\nset -eu\n#{body}")
+    File.chmod(0o700, path)
+  end
+
+  # Runs the actual public converter entry point in a child process.
+  def run_source_page_cli(fixture, first: 58, last: 58, backend: "native-bbox", cached: false, env: {}, extra: [])
+    command = File.expand_path("../bin/#{cached ? "convert-cached" : "convert"}", __dir__)
+    arguments = [
+      fixture.fetch(:input), "--config", fixture.fetch(:config),
+      "--output-dir", fixture.fetch(:output), "--title", "probe",
+      "--backend", backend, "--from", first.to_s, "--to", last.to_s,
+      "--printed-page-offset", "-7"
+    ]
+    arguments << "--no-page-cache" unless cached
+    Open3.capture3(fixture.fetch(:env).merge(env), RbConfig.ruby, command, *arguments, *extra)
+  end
+
+  # Loads the actual receipt generated by the CLI subprocess.
+  def source_page_receipt(fixture)
+    JSON.parse(File.read(fixture.fetch(:receipt), encoding: "UTF-8"))
+  end
 
   # Renders synthetic line specifications through the public XHTML entry point.
   def render(specs, raw: nil)

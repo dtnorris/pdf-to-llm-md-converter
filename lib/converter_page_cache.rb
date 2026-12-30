@@ -57,8 +57,17 @@ module PdfToLlmMd
         root: @page_cache_root,
         input_path: input,
         settings_sha256: @page_cache_settings_sha256,
-        adapter: adapter_name(@adapter)
+        adapter: page_cache_adapter_identity
       )
+    end
+
+    # Prevent pre-direct-extraction checkpoints from being reused as source-page results.
+    # Other adapter identities and printed-page OCR checkpoints remain unchanged.
+    def page_cache_adapter_identity
+      identity = adapter_name(@adapter)
+      return "#{identity}:source-page-v1" if @adapter.respond_to?(:convert_page_with_metadata)
+
+      identity
     end
 
     # Returns printed labels using backend-independent OCR checkpoints when enabled.
@@ -136,32 +145,12 @@ module PdfToLlmMd
 
               unless extraction
                 extraction_adapter = refresh_page ? refresh_adapter_for(page) : @adapter
-                page_pdf = extract_page(
+                extraction = extract_page_document(
                   input: input,
                   page: page,
-                  tmpdir: tmpdir
+                  tmpdir: tmpdir,
+                  adapter: extraction_adapter
                 )
-
-                page_output = File.join(
-                  tmpdir,
-                  "docling-page-#{format('%04d', page)}"
-                )
-
-                extraction = if extraction_adapter.respond_to?(:convert_with_metadata)
-                  extraction_adapter.convert_with_metadata(
-                    input: page_pdf,
-                    output_dir: page_output
-                  )
-                else
-                  ExtractionResult.new(
-                    markdown: extraction_adapter.convert(
-                      input: page_pdf,
-                      output_dir: page_output
-                    ),
-                    backend: adapter_name(extraction_adapter),
-                    diagnostics: {}.freeze
-                  )
-                end
 
                 cache.store(page, extraction)
               end

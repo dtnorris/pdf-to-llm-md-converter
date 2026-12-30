@@ -188,7 +188,14 @@ Force a backend when reproducing or debugging a conversion:
 bin/convert input.pdf --backend docling
 bin/convert input.pdf --backend apple-vision
 bin/convert input.pdf --backend auto
+bin/convert input.pdf --backend native-bbox --from 58 --to 58
 ```
+
+The opt-in `native-bbox` backend reads each selected physical page directly from
+the original PDF using Poppler's single-page range for both raw and bounding-box
+text extraction. It retains its existing geometry, exact coverage and
+region-review checks and records `native_source_pdf_page` in page diagnostics.
+Other backends still use QPDF page isolation and its existing error policy.
 
 If auto mode classifies a page as scanned and Apple Vision is unavailable, the
 conversion fails closed instead of silently falling back to Docling OCR. A forced
